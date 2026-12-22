@@ -1,0 +1,9 @@
+# Bảo mật: không bao giờ upload API key lên GitHub
+.env
+.env.local
+
+# File rác Python & môi trường ảo
+__pycache__/
+*.py[cod]
+.venv/
+venv/
