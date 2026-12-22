@@ -8,7 +8,7 @@ import re
 import pandas as pd
 import streamlit as st
 
-from config import ANTHROPIC_API_KEY, CLAUDE_MODEL, DEFAULT_TICKERS, PAGE_CONFIG
+from config import DEFAULT_TICKERS, GEMINI_API_KEY, GEMINI_MODEL, PAGE_CONFIG, get_gemini_api_key
 from modules.ai_chat import ChatBot, build_stock_context
 from modules.charts import price_chart
 from modules.data_loader import get_financial_summary, get_stock_history
@@ -141,7 +141,12 @@ if "chart_range" not in st.session_state:
 if "chat_messages" not in st.session_state:
     st.session_state["chat_messages"] = []
 if "chatbot" not in st.session_state:
-    st.session_state["chatbot"] = ChatBot(api_key=ANTHROPIC_API_KEY, model=CLAUDE_MODEL)
+    st.session_state["chatbot"] = ChatBot(api_key=GEMINI_API_KEY or get_gemini_api_key(), model=GEMINI_MODEL)
+elif not st.session_state["chatbot"].is_ready():
+    # Tự nạp lại nếu người dùng vừa thêm GEMINI_API_KEY vào Streamlit Secrets
+    latest_key = get_gemini_api_key()
+    if latest_key:
+        st.session_state["chatbot"] = ChatBot(api_key=latest_key, model=GEMINI_MODEL)
 
 
 def _select_ticker(symbol: str) -> None:
@@ -160,7 +165,7 @@ def _on_search_change() -> None:
 # -------------------- HEADER & SEARCH --------------------
 st.markdown('<div class="hero-title">📈 Phân tích cổ phiếu Việt Nam</div>', unsafe_allow_html=True)
 st.markdown(
-    '<div class="hero-sub">Phong cách đầu tư giá trị Warren Buffett · Dữ liệu TCBS (vnstock) · Trợ lý AI Claude</div>',
+    '<div class="hero-sub">Phong cách đầu tư giá trị Warren Buffett · Dữ liệu TCBS (vnstock) · Trợ lý AI Google Gemini</div>',
     unsafe_allow_html=True,
 )
 
@@ -402,9 +407,10 @@ with tab_ai:
 
     if not chatbot.is_ready():
         st.warning(
-            "⚠️ **Chưa phát hiện `ANTHROPIC_API_KEY` hợp lệ** trong file `.env`. "
+            "⚠️ **Chưa phát hiện `GEMINI_API_KEY` hợp lệ** trong **Streamlit Secrets** hoặc file `.env`. "
             "Các tab **Chỉ số** và **Biểu đồ** vẫn hoạt động bình thường. "
-            "Hãy dán API key thật của Anthropic vào `.env` rồi khởi động lại app để bật chatbot AI."
+            "Hãy lấy key miễn phí tại [aistudio.google.com/apikey](https://aistudio.google.com/apikey) "
+            "rồi dán vào `GEMINI_API_KEY` để bật chatbot AI."
         )
 
     # Hiển thị lịch sử chat
