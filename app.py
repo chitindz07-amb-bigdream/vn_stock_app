@@ -20,10 +20,10 @@ from config import (
 from modules.ai_chat import ChatBot, build_stock_context
 from modules.charts import price_chart
 from modules.data_loader import (
+    get_data_source_info,
     get_financial_summary,
     get_last_errors,
     get_stock_history,
-    get_vnstock_version,
 )
 from modules.metrics import compute_metrics, fmt, metrics_table_html
 
@@ -180,7 +180,7 @@ st.markdown('<div class="hero-title">📈 Phân tích cổ phiếu Việt Nam</d
 _SOURCES_LABEL = " → ".join(FALLBACK_SOURCES)
 st.markdown(
     f'<div class="hero-sub">Phong cách đầu tư giá trị Warren Buffett · '
-    f'Dữ liệu {html.escape(_SOURCES_LABEL)} (vnstock) · Trợ lý AI Google Gemini</div>',
+    f'Dữ liệu {html.escape(_SOURCES_LABEL)} (HTTP API) · Trợ lý AI Google Gemini</div>',
     unsafe_allow_html=True,
 )
 
@@ -258,7 +258,7 @@ def _render_debug_errors(expanded: bool = False) -> None:
     if not loader_errors and not top_level_exceptions:
         return
     with st.expander("🔍 Chi tiết lỗi kỹ thuật (debug)", expanded=expanded):
-        st.caption(f"Phiên bản `vnstock`: **`{get_vnstock_version()}`** · Thứ tự nguồn: `{_SOURCES_LABEL}`")
+        st.caption(f"`{get_data_source_info()}`")
         if loader_errors:
             st.code("\n".join(loader_errors), language="text")
         for exc in top_level_exceptions:
@@ -268,7 +268,7 @@ def _render_debug_errors(expanded: bool = False) -> None:
 if not has_price and not has_fin:
     st.error(
         f"❌ Không tìm thấy dữ liệu cho mã **`{ticker}`** qua các nguồn `{_SOURCES_LABEL}` "
-        f"(mã không tồn tại, máy chủ nước ngoài bị chặn, API `vnstock` đổi chuẩn hoặc chạm giới hạn truy cập)."
+        f"(mã không tồn tại, máy chủ từ chối kết nối hoặc đang tạm gián đoạn)."
     )
     _render_debug_errors(expanded=True)
     st.stop()
@@ -484,7 +484,7 @@ with tab_ai:
             st.session_state["chat_messages"] = st.session_state["chat_messages"][-20:]
 
 st.markdown(
-    f'<div class="disclaimer">Dữ liệu lấy từ nguồn {html.escape(_SOURCES_LABEL)} thông qua vnstock (cache 1 giờ). '
+    f'<div class="disclaimer">Dữ liệu lấy trực tiếp từ HTTP API công khai ({html.escape(_SOURCES_LABEL)}, cache 1 giờ). '
     'Thông tin và phân tích AI chỉ mang tính tham khảo, không phải khuyến nghị đầu tư.</div>',
     unsafe_allow_html=True,
 )

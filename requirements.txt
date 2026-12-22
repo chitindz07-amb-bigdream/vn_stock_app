@@ -1,7 +1,5 @@
---extra-index-url https://vnstocks.com/api/packages
 streamlit
-vnstock
+pandas
+requests
 plotly
 google-genai
-python-dotenv
-pandas

@@ -1,11 +1,15 @@
 import os
 from pathlib import Path
 
-from dotenv import load_dotenv
-
-# Luôn nạp .env nằm cạnh config.py bất kể thư mục chạy streamlit
 BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(dotenv_path=BASE_DIR / ".env")
+
+# Tải .env nếu có python-dotenv (local); trên Streamlit Cloud không bắt buộc phải cài gói này
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(dotenv_path=BASE_DIR / ".env")
+except ImportError:
+    pass
 
 
 def get_gemini_api_key() -> str:
@@ -39,5 +43,5 @@ GEMINI_MODEL = "gemini-2.5-flash"
 CACHE_TTL = 3600  # giây (1 giờ)
 
 VALID_PERIODS = ["1W", "1M", "3M", "6M", "1Y", "2Y", "5Y", "MAX"]
-DATA_SOURCE = "VCI"
-FALLBACK_SOURCES = ["VCI", "TCBS", "MSN"]
+DATA_SOURCE = "DNSE"
+FALLBACK_SOURCES = ["DNSE", "VNDirect", "TCBS"]
