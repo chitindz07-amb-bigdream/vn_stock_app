@@ -1,4 +1,4 @@
-"""Data loader module using vnstock (primary='VCI', fallback='TCBS'/'MSN') with TTL caching and error capture."""
+"""Direct HTTP data loader using only requests + pandas (DNSE / VNDirect / TCBS public APIs)."""
 
 from __future__ import annotations
 
@@ -13,13 +13,25 @@ import traceback
 from typing import Any, Callable
 
 import pandas as pd
+import requests
 
-from config import CACHE_TTL, DATA_SOURCE, FALLBACK_SOURCES, VALID_PERIODS
+from config import CACHE_TTL, FALLBACK_SOURCES, VALID_PERIODS
 
 logger = logging.getLogger(__name__)
 
 _PRICE_COLUMNS = ["Date", "Open", "High", "Low", "Close", "Volume"]
 _TICKER_PATTERN = re.compile(r"^[A-Z0-9]{2,10}$")
+_HTTP_TIMEOUT = 12
+
+_BASE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+}
 
 # Cache lưu theo khóa (module, qualname, args, sorted_kwargs) -> (expire_ts, value)
 _CACHE: dict[tuple[Any, ...], tuple[float, Any]] = {}
@@ -31,7 +43,7 @@ _ERRORS_LOCK = threading.Lock()
 
 
 def _record_errors(ticker: str, bucket: str, errors_list: list[str]) -> None:
-    """Lưu danh sách lỗi gần nhất cho một mã & nhóm dữ liệu (price/finance)."""
+    """Lưu danh sách lỗi gần nhất cho một mã và nhóm dữ liệu (price/finance)."""
     sym = _normalize_ticker(ticker)
     with _ERRORS_LOCK:
         entry = _LAST_ERRORS.setdefault(sym, {})
@@ -39,7 +51,7 @@ def _record_errors(ticker: str, bucket: str, errors_list: list[str]) -> None:
 
 
 def get_last_errors(ticker: str | None = None) -> list[str]:
-    """Trả về danh sách thông báo lỗi kỹ thuật gần nhất cho UI debug."""
+    """Trả về danh sách lỗi kỹ thuật gần nhất cho UI debug."""
     with _ERRORS_LOCK:
         if ticker is None:
             merged: list[str] = []
@@ -55,36 +67,55 @@ def get_last_errors(ticker: str | None = None) -> list[str]:
         return merged
 
 
-def get_vnstock_version() -> str:
-    """Trả về phiên bản thư viện vnstock đang cài trên môi trường."""
-    try:
-        import importlib.metadata as meta
-
-        return meta.version("vnstock")
-    except Exception:
-        try:
-            import vnstock
-
-            return str(getattr(vnstock, "__version__", "unknown"))
-        except Exception as exc:
-            return f"không import được vnstock ({type(exc).__name__}: {exc})"
-
-
-def _get_sources() -> list[str]:
-    """Trả về danh sách nguồn dữ liệu theo thứ tự ưu tiên, không trùng lặp."""
-    ordered: list[str] = []
-    for src in [DATA_SOURCE, *FALLBACK_SOURCES]:
-        s = (src or "").strip().upper()
-        if s and s not in ordered:
-            ordered.append(s)
-    return ordered or ["VCI", "TCBS", "MSN"]
+def get_data_source_info() -> str:
+    """Mô tả nguồn dữ liệu HTTP API đang dùng."""
+    sources = " -> ".join(FALLBACK_SOURCES)
+    return f"HTTP API trực tiếp (requests {requests.__version__}): {sources}"
 
 
 def _format_exc(prefix: str, exc: Exception) -> str:
-    """Định dạng ngắn gọn exception + dòng cuối traceback để người dùng dễ debug."""
-    tb_lines = traceback.format_exception_only(type(exc), exc)
-    short = "".join(tb_lines).strip()
+    """Định dạng ngắn gọn exception để hiển thị debug."""
+    short = "".join(traceback.format_exception_only(type(exc), exc)).strip()
     return f"[{prefix}] {short}"
+
+
+def _http_get_json(
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    referer: str | None = None,
+    label: str = "http",
+    errors_out: list[str] | None = None,
+) -> Any | None:
+    """Gọi HTTP GET kèm User-Agent trình duyệt và trả về JSON, ghi nhận lỗi gốc nếu thất bại."""
+    headers = dict(_BASE_HEADERS)
+    if referer:
+        headers["Referer"] = referer
+        headers["Origin"] = referer.rstrip("/")
+    try:
+        resp = requests.get(url, params=params, headers=headers, timeout=_HTTP_TIMEOUT)
+        if resp.status_code != 200:
+            body_preview = (resp.text or "").strip().replace("\n", " ")[:250]
+            msg = f"[{label}] HTTP {resp.status_code} ({resp.reason or 'error'}) | body={body_preview}"
+            logger.warning("%s: %s", msg, url)
+            if errors_out is not None:
+                errors_out.append(msg)
+            return None
+        try:
+            return resp.json()
+        except ValueError as exc:
+            body_preview = (resp.text or "").strip().replace("\n", " ")[:250]
+            msg = f"[{label}] Lỗi parse JSON: {exc} | body={body_preview}"
+            logger.warning("%s: %s", msg, url)
+            if errors_out is not None:
+                errors_out.append(msg)
+            return None
+    except Exception as exc:
+        msg = _format_exc(label, exc)
+        logger.warning("%s: %s", msg, url)
+        if errors_out is not None:
+            errors_out.append(msg)
+        return None
 
 
 def _make_cache_key(func: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, ...]:
@@ -118,7 +149,7 @@ def _cached(ttl: int = CACHE_TTL) -> Callable[[Callable[..., Any]], Callable[...
 
             result = func(*args, **kwargs)
 
-            # Nếu dữ liệu rỗng / lỗi, cache ngắn để tránh gọi dồn rate-limit nhưng vẫn sớm thử lại
+            # Nếu dữ liệu rỗng / lỗi, cache ngắn 30 giây để tránh spam API nhưng vẫn sớm thử lại
             is_empty = result is None or (isinstance(result, pd.DataFrame) and result.empty)
             if isinstance(result, dict):
                 numeric_vals = [
@@ -223,54 +254,15 @@ def _safe_float(value: Any) -> float | None:
         return None
 
 
-def _norm_key(name: Any) -> str:
-    """Chuẩn hóa tên cột/nhãn để so khớp không phân biệt hoa thường và khoảng trắng."""
-    if isinstance(name, tuple):
-        joined = "_".join(str(part).strip() for part in name if str(part).strip() != "")
-    else:
-        joined = str(name)
-    text = joined.strip().lower()
-    text = re.sub(r"[\s\-/()%]+", "_", text)
-    text = re.sub(r"_+", "_", text).strip("_")
-    return text
-
-
-def _flatten_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Làm phẳng MultiIndex columns (đặc biệt ở nguồn VCI) và chuẩn hóa về str."""
-    out = df.copy()
-    if isinstance(out.columns, pd.MultiIndex):
-        out.columns = [
-            "_".join(str(p).strip() for p in col if str(p).strip() and str(p).strip().lower() != "nan")
-            for col in out.columns.values
-        ]
-    else:
-        out.columns = [str(c).strip() for c in out.columns]
-    return out
-
-
-def _get_vnstock_stock(symbol: str, source: str, errors_out: list[str] | None = None) -> Any | None:
-    """Khởi tạo đối tượng vnstock stock theo nguồn chỉ định, ghi nhận lỗi gốc."""
-    try:
-        from vnstock import Vnstock
-
-        return Vnstock().stock(symbol=symbol, source=source)
-    except Exception as exc:
-        msg = _format_exc(f"init:{source}", exc)
-        logger.warning("%s (%s)", msg, symbol)
-        if errors_out is not None:
-            errors_out.append(msg)
-        return None
-
-
-def _period_to_dates(period: str) -> tuple[str, str]:
-    """Chuyển mã khoảng thời gian sang chuỗi ngày (start, end) định dạng YYYY-MM-DD."""
+def _period_to_dates(period: str) -> tuple[dt.date, dt.date]:
+    """Chuyển mã khoảng thời gian sang cặp (start_date, end_date)."""
     today = dt.date.today()
     p = (period or "1Y").strip().upper()
     if p not in VALID_PERIODS:
         p = "1Y"
 
     days_map = {
-        "1W": 10,     # dư vài ngày cuối tuần/lễ để đảm bảo đủ phiên
+        "1W": 10,     # dư vài ngày nghỉ cuối tuần/lễ
         "1M": 32,
         "3M": 95,
         "6M": 185,
@@ -279,102 +271,173 @@ def _period_to_dates(period: str) -> tuple[str, str]:
         "5Y": 1835,
     }
     if p == "MAX":
-        start_date = dt.date(2000, 1, 1)
+        start_date = dt.date(2005, 1, 1)
     else:
         start_date = today - dt.timedelta(days=days_map.get(p, 370))
-    return start_date.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")
+    return start_date, today
 
 
-def _normalize_price_df(raw_df: pd.DataFrame, period_key: str) -> pd.DataFrame:
-    """Chuẩn hóa DataFrame lịch sử giá về các cột Date, Open, High, Low, Close, Volume."""
-    df = _flatten_columns(raw_df)
+def _date_to_unix(d: dt.date, end_of_day: bool = False) -> int:
+    """Chuyển dt.date sang Unix timestamp (giây)."""
+    hour, minute, second = (23, 59, 59) if end_of_day else (0, 0, 0)
+    combined = dt.datetime(d.year, d.month, d.day, hour, minute, second, tzinfo=dt.timezone.utc)
+    return int(combined.timestamp())
 
-    col_map = {
-        "time": "Date",
-        "date": "Date",
-        "ngay": "Date",
-        "ngày": "Date",
-        "ngay_giao_dich": "Date",
-        "ngày_giao_dịch": "Date",
-        "tradingdate": "Date",
-        "trading_date": "Date",
-        "open": "Open",
-        "mo_cua": "Open",
-        "mở_cửa": "Open",
-        "gia_mo_cua": "Open",
-        "giá_mở_cửa": "Open",
-        "high": "High",
-        "cao": "High",
-        "cao_nhat": "High",
-        "cao_nhất": "High",
-        "gia_cao_nhat": "High",
-        "giá_cao_nhất": "High",
-        "low": "Low",
-        "thap": "Low",
-        "thấp": "Low",
-        "thap_nhat": "Low",
-        "thấp_nhất": "Low",
-        "gia_thap_nhat": "Low",
-        "giá_thấp_nhất": "Low",
-        "close": "Close",
-        "dong_cua": "Close",
-        "đóng_cửa": "Close",
-        "gia_dong_cua": "Close",
-        "giá_đóng_cửa": "Close",
-        "volume": "Volume",
-        "vol": "Volume",
-        "khoi_luong": "Volume",
-        "khối_lượng": "Volume",
-        "klgd": "Volume",
-    }
 
-    rename_dict: dict[str, str] = {}
-    used_targets: set[str] = set()
-    for col in df.columns:
-        target = col_map.get(_norm_key(col))
-        if target and target not in used_targets:
-            rename_dict[col] = target
-            used_targets.add(target)
-
-    df = df.rename(columns=rename_dict)
-
-    if "Date" not in df.columns or "Close" not in df.columns:
+def _finalize_price_df(df: pd.DataFrame, period_key: str) -> pd.DataFrame:
+    """Chuẩn hóa kiểu dữ liệu, sắp xếp, bỏ trùng và quy đổi giá về VND."""
+    if df is None or df.empty or "Date" not in df.columns or "Close" not in df.columns:
         return _empty_price_df()
 
+    out = df.copy()
     for col in _PRICE_COLUMNS:
-        if col not in df.columns:
-            df[col] = float("nan") if col != "Date" else pd.NaT
+        if col not in out.columns:
+            out[col] = float("nan") if col != "Date" else pd.NaT
 
-    df = df[_PRICE_COLUMNS].copy()
-    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    out = out[_PRICE_COLUMNS].copy()
+    out["Date"] = pd.to_datetime(out["Date"], errors="coerce")
     for num_col in ("Open", "High", "Low", "Close", "Volume"):
-        df[num_col] = pd.to_numeric(df[num_col], errors="coerce").astype("float64")
+        out[num_col] = pd.to_numeric(out[num_col], errors="coerce").astype("float64")
 
-    df = df.dropna(subset=["Date", "Close"])
-    if df.empty:
+    out = out.dropna(subset=["Date", "Close"])
+    if out.empty:
         return _empty_price_df()
 
-    if getattr(df["Date"].dt, "tz", None) is not None:
-        df["Date"] = df["Date"].dt.tz_convert(None)
+    if getattr(out["Date"].dt, "tz", None) is not None:
+        out["Date"] = out["Date"].dt.tz_convert(None)
 
-    df = df.sort_values("Date").drop_duplicates(subset=["Date"], keep="last").reset_index(drop=True)
+    out = out.sort_values("Date").drop_duplicates(subset=["Date"], keep="last").reset_index(drop=True)
 
-    if period_key == "1W" and len(df) > 7:
-        cutoff = df["Date"].max() - pd.Timedelta(days=7)
-        df = df[df["Date"] >= cutoff].reset_index(drop=True)
+    if period_key == "1W" and len(out) > 7:
+        cutoff = out["Date"].max() - pd.Timedelta(days=7)
+        out = out[out["Date"] >= cutoff].reset_index(drop=True)
 
-    # VCI/TCBS lịch sử giá thường trả đơn vị nghìn đồng (vd: 27.5 thay vì 27500)
-    median_close = _safe_float(df["Close"].median())
+    # DNSE/Entrade, VNDirect và TCBS thường trả đơn vị nghìn đồng (vd: 27.5 -> 27,500 đ)
+    median_close = _safe_float(out["Close"].median())
     if median_close is not None and 0 < median_close < 1000:
         for price_col in ("Open", "High", "Low", "Close"):
-            df[price_col] = df[price_col] * 1000.0
+            out[price_col] = out[price_col] * 1000.0
 
-    return df
+    return out
+
+
+def _fetch_price_dnse(symbol: str, start_d: dt.date, end_d: dt.date, errors: list[str]) -> pd.DataFrame:
+    """Lấy lịch sử giá từ DNSE / Entrade chart-api v2."""
+    url = "https://services.entrade.com.vn/chart-api/v2/ohlcs/stock"
+    params = {
+        "from": _date_to_unix(start_d),
+        "to": _date_to_unix(end_d, end_of_day=True),
+        "symbol": symbol,
+        "resolution": "1D",
+    }
+    data = _http_get_json(
+        url,
+        params=params,
+        referer="https://banggia.dnse.com.vn/",
+        label="price:DNSE",
+        errors_out=errors,
+    )
+    if not isinstance(data, dict) or not data.get("t") or not data.get("c"):
+        errors.append("[price:DNSE] Không có dữ liệu OHLC trả về")
+        return _empty_price_df()
+
+    try:
+        dates = pd.to_datetime(data["t"], unit="s", errors="coerce")
+        return pd.DataFrame(
+            {
+                "Date": dates,
+                "Open": data.get("o", []),
+                "High": data.get("h", []),
+                "Low": data.get("l", []),
+                "Close": data.get("c", []),
+                "Volume": data.get("v", []),
+            }
+        )
+    except Exception as exc:
+        errors.append(_format_exc("price:DNSE.parse", exc))
+        return _empty_price_df()
+
+
+def _fetch_price_vndirect(symbol: str, start_d: dt.date, end_d: dt.date, errors: list[str]) -> pd.DataFrame:
+    """Lấy lịch sử giá từ VNDirect Finfo API v4."""
+    url = "https://finfo-api.vndirect.com.vn/v4/stock_prices"
+    params = {
+        "sort": "date",
+        "size": 9999,
+        "page": 1,
+        "q": f"code:{symbol}~date:gte:{start_d.isoformat()}~date:lte:{end_d.isoformat()}",
+    }
+    data = _http_get_json(
+        url,
+        params=params,
+        referer="https://dstock.vndirect.com.vn/",
+        label="price:VNDirect",
+        errors_out=errors,
+    )
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not rows:
+        errors.append("[price:VNDirect] Danh sách data rỗng")
+        return _empty_price_df()
+
+    try:
+        raw = pd.DataFrame(rows)
+        return pd.DataFrame(
+            {
+                "Date": raw.get("date"),
+                "Open": raw.get("adOpen", raw.get("open")),
+                "High": raw.get("adHigh", raw.get("high")),
+                "Low": raw.get("adLow", raw.get("low")),
+                "Close": raw.get("adClose", raw.get("close")),
+                "Volume": raw.get("nmVolume", raw.get("volume")),
+            }
+        )
+    except Exception as exc:
+        errors.append(_format_exc("price:VNDirect.parse", exc))
+        return _empty_price_df()
+
+
+def _fetch_price_tcbs(symbol: str, start_d: dt.date, end_d: dt.date, errors: list[str]) -> pd.DataFrame:
+    """Lấy lịch sử giá từ TCBS stock-insight API."""
+    url = "https://apipubaws.tcbs.com.vn/stock-insight/v1/stock/bars-long-term"
+    params = {
+        "ticker": symbol,
+        "type": "stock",
+        "resolution": "D",
+        "from": _date_to_unix(start_d),
+        "to": _date_to_unix(end_d, end_of_day=True),
+    }
+    data = _http_get_json(
+        url,
+        params=params,
+        referer="https://tcinvest.tcbs.com.vn/",
+        label="price:TCBS",
+        errors_out=errors,
+    )
+    rows = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(rows, list) or not rows:
+        errors.append("[price:TCBS] Danh sách data rỗng")
+        return _empty_price_df()
+
+    try:
+        raw = pd.DataFrame(rows)
+        return pd.DataFrame(
+            {
+                "Date": raw.get("tradingDate"),
+                "Open": raw.get("open"),
+                "High": raw.get("high"),
+                "Low": raw.get("low"),
+                "Close": raw.get("close"),
+                "Volume": raw.get("volume"),
+            }
+        )
+    except Exception as exc:
+        errors.append(_format_exc("price:TCBS.parse", exc))
+        return _empty_price_df()
 
 
 @_cached(ttl=CACHE_TTL)
 def get_stock_history(ticker: str, period: str = "1Y") -> pd.DataFrame:
-    """Lấy lịch sử giá cổ phiếu, ưu tiên VCI và tự động dự phòng sang TCBS / MSN."""
+    """Lấy lịch sử giá cổ phiếu qua HTTP API công khai (DNSE -> VNDirect -> TCBS)."""
     symbol = _normalize_ticker(ticker)
     errors: list[str] = []
     if not _is_valid_ticker(symbol):
@@ -385,316 +448,267 @@ def get_stock_history(ticker: str, period: str = "1Y") -> pd.DataFrame:
     if period_key not in VALID_PERIODS:
         period_key = "1Y"
 
-    start_str, end_str = _period_to_dates(period_key)
+    start_d, end_d = _period_to_dates(period_key)
 
-    for src in _get_sources():
-        stock = _get_vnstock_stock(symbol, source=src, errors_out=errors)
-        if stock is None:
-            continue
-
-        try:
-            raw_df = stock.quote.history(start=start_str, end=end_str, interval="1D")
-        except Exception as exc:
-            errors.append(_format_exc(f"price:{src}.quote.history", exc))
-            logger.warning("Lỗi lấy lịch sử giá %s từ %s (%s): %s", symbol, src, period_key, exc)
-            continue
-
-        if raw_df is None or not isinstance(raw_df, pd.DataFrame) or raw_df.empty:
-            errors.append(f"[price:{src}.quote.history] Trả về DataFrame rỗng")
-            continue
-
-        try:
-            norm_df = _normalize_price_df(raw_df, period_key)
-            if not norm_df.empty:
+    for name, fetcher in (
+        ("DNSE", _fetch_price_dnse),
+        ("VNDirect", _fetch_price_vndirect),
+        ("TCBS", _fetch_price_tcbs),
+    ):
+        raw_df = fetcher(symbol, start_d, end_d, errors)
+        if not raw_df.empty:
+            final_df = _finalize_price_df(raw_df, period_key)
+            if not final_df.empty:
                 _record_errors(symbol, "price", [])
-                return norm_df
-            errors.append(
-                f"[price:{src}.normalize] Không khớp cột Date/Close (cột gốc: {list(raw_df.columns)[:8]})"
-            )
-        except Exception as exc:
-            errors.append(_format_exc(f"price:{src}.normalize", exc))
-            logger.warning("Lỗi chuẩn hóa dữ liệu giá %s (%s): %s", symbol, src, exc)
+                return final_df
+            errors.append(f"[price:{name}] Dữ liệu sau chuẩn hóa rỗng")
 
     _record_errors(symbol, "price", errors)
     return _empty_price_df()
 
 
-def _extract_from_wide_df(
-    df: pd.DataFrame,
-    alias_map: dict[str, list[str]],
-) -> tuple[dict[str, float | None], pd.DataFrame | None]:
-    """Trích xuất giá trị từ DataFrame bảng ngang (hỗ trợ cả cột MultiIndex đã flatten của VCI)."""
-    out: dict[str, float | None] = {k: None for k in alias_map}
-    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
-        return out, None
-
-    norm_df = _flatten_columns(df)
-    norm_col_lookup: dict[str, str] = {}
-    for col in norm_df.columns:
-        nk = _norm_key(col)
-        if nk not in norm_col_lookup:
-            norm_col_lookup[nk] = col
-
-    # Sắp xếp lấy kỳ mới nhất (năm/quý giảm dần)
-    sort_cols: list[str] = []
-    for k in ("year_report", "year", "năm", "meta_yearreport", "meta_year", "quarter", "quý", "period", "kỳ"):
-        if k in norm_col_lookup and norm_col_lookup[k] not in sort_cols:
-            sort_cols.append(norm_col_lookup[k])
-    if not sort_cols:
-        for nk, orig_col in norm_col_lookup.items():
-            if nk.endswith("_yearreport") or nk.endswith("_year") or nk == "nam":
-                sort_cols.append(orig_col)
-                break
-
-    if sort_cols:
-        try:
-            temp = norm_df.copy()
-            for sc in sort_cols:
-                temp[sc] = pd.to_numeric(temp[sc], errors="coerce")
-            norm_df = temp.sort_values(by=sort_cols, ascending=False, na_position="last")
-        except Exception:
-            pass
-
-    for target_key, aliases in alias_map.items():
-        matched_col = None
-        # 1) Khớp chính xác
-        for alias in aliases:
-            na = _norm_key(alias)
-            if na in norm_col_lookup:
-                matched_col = norm_col_lookup[na]
-                break
-        # 2) Khớp phần đuôi sau dấu '_' (rất hữu ích cho VCI MultiIndex đã flatten: vd "chi_tieu_dinh_gia_p_e")
-        if matched_col is None:
-            for alias in aliases:
-                na = _norm_key(alias)
-                if len(na) >= 3:
-                    for nk, orig_col in norm_col_lookup.items():
-                        if nk == na or nk.endswith(f"_{na}"):
-                            matched_col = orig_col
-                            break
-                if matched_col is not None:
-                    break
-        # 3) Khớp chứa chuỗi con (chỉ áp dụng cho từ khóa đủ dài để tránh khớp nhầm)
-        if matched_col is None:
-            for alias in aliases:
-                na = _norm_key(alias)
-                if len(na) >= 5:
-                    for nk, orig_col in norm_col_lookup.items():
-                        if na in nk:
-                            matched_col = orig_col
-                            break
-                if matched_col is not None:
-                    break
-        if matched_col is None:
-            continue
-
-        for val in norm_df[matched_col].tolist():
-            fval = _safe_float(val)
-            if fval is not None:
-                out[target_key] = fval
-                break
-
-    return out, norm_df
-
-
-def _is_tidy_format(df: pd.DataFrame) -> bool:
-    """Nhận diện DataFrame báo cáo tài chính dạng dọc (tidy/long) ở vnstock mới."""
-    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
-        return False
-    cols = {_norm_key(c) for c in df.columns}
-    has_val = "value" in cols or "giá_trị" in cols or "gia_tri" in cols
-    has_id_or_name = bool(cols & {"id", "item_code", "name", "chỉ_tiêu", "chi_tieu", "item"})
-    return has_val and has_id_or_name
-
-
-def _extract_from_tidy_df(
-    df: pd.DataFrame,
-    id_keywords: dict[str, list[str]],
-) -> tuple[dict[str, float | None], str | None]:
-    """Trích xuất chỉ số từ DataFrame dạng dọc (id, name, unit, year/period, value)."""
-    out: dict[str, float | None] = {k: None for k in id_keywords}
-    detected_unit: str | None = None
-    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
-        return out, None
-
-    norm_df = _flatten_columns(df).copy()
-    lookup = {_norm_key(c): c for c in norm_df.columns}
-
-    id_col = next((lookup[k] for k in ("id", "item_code", "code") if k in lookup), None)
-    name_col = next((lookup[k] for k in ("name", "item", "chỉ_tiêu", "chi_tieu") if k in lookup), None)
-    val_col = next((lookup[k] for k in ("value", "giá_trị", "gia_tri") if k in lookup), None)
-    unit_col = next((lookup[k] for k in ("unit", "đơn_vị", "don_vi") if k in lookup), None)
-    year_col = next((lookup[k] for k in ("year", "year_report", "năm", "period", "time") if k in lookup), None)
-
-    if val_col is None:
-        return out, None
-
-    if year_col is not None:
-        try:
-            norm_df["_sort_period"] = pd.to_numeric(norm_df[year_col], errors="coerce")
-            norm_df = norm_df.sort_values("_sort_period", ascending=False, na_position="last")
-        except Exception:
-            pass
-
-    for target_key, patterns in id_keywords.items():
-        pat_norms = [_norm_key(p) for p in patterns]
-        for _, row in norm_df.iterrows():
-            id_text = _norm_key(row[id_col]) if id_col else ""
-            name_text = _norm_key(row[name_col]) if name_col else ""
-            matched = any(
-                (p == id_text or (len(p) >= 5 and p in id_text))
-                or (p == name_text or (len(p) >= 5 and p in name_text))
-                for p in pat_norms
-            )
-            if matched:
-                fval = _safe_float(row[val_col])
-                if fval is not None:
-                    out[target_key] = fval
-                    if unit_col and detected_unit is None:
-                        u = row[unit_col]
-                        if isinstance(u, str) and u.strip():
-                            detected_unit = u.strip().lower()
-                    break
-
-    return out, detected_unit
-
-
-def _normalize_percent_scale(
-    val: float | None,
-    df: pd.DataFrame | None,
-    col_aliases: list[str],
-    threshold: float = 1.5,
-) -> float | None:
-    """Quy đổi chỉ số dạng thập phân (0.25) sang phần trăm (25.0) một cách nhất quán."""
+def _scale_percent(val: float | None, series_vals: list[float], threshold: float = 1.5) -> float | None:
+    """Quy đổi tỷ lệ thập phân (0.25) sang phần trăm (25.0) nếu cả chuỗi nằm trong thang thập phân."""
     if val is None:
         return None
-    if df is not None and not df.empty:
-        norm_lookup = {_norm_key(c): c for c in df.columns}
-        matched_col = None
-        for alias in col_aliases:
-            na = _norm_key(alias)
-            if na in norm_lookup:
-                matched_col = norm_lookup[na]
-                break
-            for nk, orig in norm_lookup.items():
-                if nk.endswith(f"_{na}") or (len(na) >= 5 and na in nk):
-                    matched_col = orig
-                    break
-            if matched_col is not None:
-                break
-        if matched_col is not None:
-            series = pd.to_numeric(df[matched_col], errors="coerce").dropna().abs()
-            if not series.empty:
-                return val * 100.0 if float(series.max()) <= threshold else val
+    valid = [abs(x) for x in series_vals if x is not None]
+    if valid:
+        return val * 100.0 if max(valid) <= threshold else val
     return val * 100.0 if abs(val) <= threshold else val
 
 
-def _extract_industry(stock: Any, source: str, errors_out: list[str]) -> str | None:
-    """Lấy thông tin ngành từ company.overview(), ghi nhận lỗi nếu thất bại."""
-    try:
-        ov = stock.company.overview()
-    except Exception as exc:
-        errors_out.append(_format_exc(f"overview:{source}.company.overview", exc))
-        return None
+def _sort_latest(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sắp xếp danh sách kỳ báo cáo theo năm/ngày báo cáo giảm dần (mới nhất lên đầu)."""
 
-    if ov is None or not isinstance(ov, pd.DataFrame) or ov.empty:
-        return None
+    def _key(r: dict[str, Any]) -> tuple[int, int, str]:
+        yr = int(_safe_float(r.get("year")) or _safe_float(r.get("yearReport")) or 0)
+        qtr = int(_safe_float(r.get("quarter")) or _safe_float(r.get("lengthReport")) or 0)
+        rdate = str(r.get("reportDate") or "")
+        return (yr, qtr, rdate)
 
     try:
-        ov = _flatten_columns(ov)
-        lookup = {_norm_key(c): c for c in ov.columns}
-        candidates = (
-            "industry",
-            "icb_name3",
-            "icb_name2",
-            "icb_name4",
-            "ngành",
-            "nganh",
-            "sector",
-            "industry_en",
+        return sorted((r for r in rows if isinstance(r, dict)), key=_key, reverse=True)
+    except Exception:
+        return [r for r in rows if isinstance(r, dict)]
+
+
+def _pick_from_rows(rows: list[dict[str, Any]], keys: tuple[str, ...]) -> tuple[float | None, list[float]]:
+    """Lấy giá trị hợp lệ mới nhất và toàn bộ chuỗi lịch sử cho một chỉ số."""
+    series: list[float] = []
+    first_val: float | None = None
+    for row in rows:
+        for k in keys:
+            if k in row:
+                fval = _safe_float(row.get(k))
+                if fval is not None:
+                    series.append(fval)
+                    if first_val is None:
+                        first_val = fval
+                    break
+    return first_val, series
+
+
+def _fill_from_tcbs(symbol: str, summary: dict[str, Any], errors: list[str]) -> None:
+    """Lấy thông tin công ty, chỉ số tài chính, KQKD và CĐKT từ TCBS REST API."""
+    referer = "https://tcinvest.tcbs.com.vn/"
+
+    # 1. Overview (ngành)
+    ov = _http_get_json(
+        f"https://apipubaws.tcbs.com.vn/tcanalysis/v1/ticker/{symbol}/overview",
+        referer=referer,
+        label="finance:TCBS.overview",
+        errors_out=errors,
+    )
+    if isinstance(ov, dict):
+        ind = ov.get("industry") or ov.get("industryEn") or ov.get("sector")
+        if ind and str(ind).strip():
+            summary["industry"] = str(ind).strip()
+
+    # 2. Financial Ratios (yearly=1)
+    ratios = _http_get_json(
+        f"https://apipubaws.tcbs.com.vn/tcanalysis/v1/finance/{symbol}/financialratio",
+        params={"yearly": 1, "isAll": "true"},
+        referer=referer,
+        label="finance:TCBS.ratio",
+        errors_out=errors,
+    )
+    if isinstance(ratios, list) and ratios:
+        rows = _sort_latest(ratios)
+        summary["pe"], _ = _pick_from_rows(rows, ("priceToEarning", "pe"))
+        summary["pb"], _ = _pick_from_rows(rows, ("priceToBook", "pb"))
+        summary["eps"], _ = _pick_from_rows(rows, ("earningPerShare", "eps"))
+        summary["bvps"], _ = _pick_from_rows(rows, ("bookValuePerShare", "bvps"))
+        summary["debt_to_equity"], _ = _pick_from_rows(rows, ("debtOnEquity", "debtToEquity"))
+
+        roe_val, roe_series = _pick_from_rows(rows, ("roe",))
+        roa_val, roa_series = _pick_from_rows(rows, ("roa",))
+        nm_val, nm_series = _pick_from_rows(rows, ("postTaxMargin", "netProfitMargin"))
+        div_val, div_series = _pick_from_rows(rows, ("dividend", "dividendYield"))
+
+        summary["roe"] = _scale_percent(roe_val, roe_series, threshold=1.5)
+        summary["roa"] = _scale_percent(roa_val, roa_series, threshold=1.0)
+        summary["net_margin"] = _scale_percent(nm_val, nm_series, threshold=1.5)
+        summary["dividend_yield"] = _scale_percent(div_val, div_series, threshold=0.5)
+
+    # 3. Income Statement (yearly=1)
+    inc = _http_get_json(
+        f"https://apipubaws.tcbs.com.vn/tcanalysis/v1/finance/{symbol}/incomestatement",
+        params={"yearly": 1, "isAll": "true"},
+        referer=referer,
+        label="finance:TCBS.income",
+        errors_out=errors,
+    )
+    if isinstance(inc, list) and inc:
+        rows = _sort_latest(inc)
+        summary["revenue"], _ = _pick_from_rows(rows, ("revenue", "netRevenue"))
+        summary["net_profit"], _ = _pick_from_rows(rows, ("postTaxProfit", "netProfit", "attributeToParentCompany"))
+
+    # 4. Balance Sheet (yearly=1)
+    bs = _http_get_json(
+        f"https://apipubaws.tcbs.com.vn/tcanalysis/v1/finance/{symbol}/balancesheet",
+        params={"yearly": 1, "isAll": "true"},
+        referer=referer,
+        label="finance:TCBS.balance",
+        errors_out=errors,
+    )
+    if isinstance(bs, list) and bs:
+        rows = _sort_latest(bs)
+        t_debt, _ = _pick_from_rows(rows, ("totalDebt", "debt"))
+        if t_debt is None:
+            s_debt, _ = _pick_from_rows(rows, ("shortDebt", "shortTermDebt"))
+            l_debt, _ = _pick_from_rows(rows, ("longDebt", "longTermDebt"))
+            if s_debt is not None or l_debt is not None:
+                t_debt = (s_debt or 0.0) + (l_debt or 0.0)
+        summary["total_debt"] = t_debt
+        summary["equity"], _ = _pick_from_rows(rows, ("equity", "ownersEquity"))
+
+    # TCBS báo cáo KQKD / CĐKT thường tính bằng tỷ VND -> quy đổi thống nhất về VND
+    money_keys = ("revenue", "net_profit", "total_debt", "equity")
+    mags = [abs(summary[k]) for k in money_keys if summary[k] is not None and summary[k] != 0]
+    if mags and max(mags) < 1e8:
+        for k in money_keys:
+            if summary[k] is not None:
+                summary[k] = summary[k] * 1e9
+
+
+def _fill_from_vndirect(symbol: str, summary: dict[str, Any], errors: list[str]) -> None:
+    """Dự phòng lấy thông tin công ty và chỉ số tài chính từ VNDirect Finfo API v4."""
+    referer = "https://dstock.vndirect.com.vn/"
+
+    # 1. Ngành (nếu còn thiếu)
+    if not summary.get("industry"):
+        prof = _http_get_json(
+            "https://finfo-api.vndirect.com.vn/v4/company_profiles",
+            params={"q": f"code:{symbol}", "size": 1},
+            referer=referer,
+            label="finance:VNDirect.profile",
+            errors_out=errors,
         )
-        for key in candidates:
-            col = lookup.get(key)
-            if col is not None:
-                val = ov.iloc[0][col]
-                if val is not None and not (isinstance(val, float) and math.isnan(val)):
-                    text = str(val).strip()
-                    if text and text.lower() not in ("nan", "none", "n/a"):
-                        return text
-    except Exception as exc:
-        errors_out.append(_format_exc(f"overview:{source}.parse", exc))
-    return None
+        rows = prof.get("data") if isinstance(prof, dict) else None
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            ind = rows[0].get("industryName") or rows[0].get("icbName") or rows[0].get("sector")
+            if ind and str(ind).strip():
+                summary["industry"] = str(ind).strip()
 
+    if not summary.get("industry"):
+        stocks_info = _http_get_json(
+            "https://finfo-api.vndirect.com.vn/stocks",
+            params={"q": f"code:{symbol}"},
+            referer=referer,
+            label="finance:VNDirect.stocks",
+            errors_out=errors,
+        )
+        rows = stocks_info.get("data") if isinstance(stocks_info, dict) else None
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            ind = rows[0].get("industryName") or rows[0].get("floor")
+            if ind and str(ind).strip():
+                summary["industry"] = str(ind).strip()
 
-def _safe_call_finance(
-    func: Callable[..., Any],
-    label: str,
-    errors_out: list[str],
-    **kwargs: Any,
-) -> pd.DataFrame | None:
-    """Gọi hàm tài chính vnstock linh hoạt theo tham số hỗ trợ ở từng phiên bản."""
-    try:
-        res = func(**kwargs)
-        if isinstance(res, pd.DataFrame) and not res.empty:
-            return res
-        errors_out.append(f"[{label}] Trả về DataFrame rỗng")
-        return None
-    except TypeError:
-        simplified = {k: v for k, v in kwargs.items() if k == "period"}
-        try:
-            res = func(**simplified)
-            if isinstance(res, pd.DataFrame) and not res.empty:
-                return res
-            errors_out.append(f"[{label}] Trả về DataFrame rỗng")
-            return None
-        except Exception as exc:
-            errors_out.append(_format_exc(label, exc))
-            return None
-    except Exception as exc:
-        errors_out.append(_format_exc(label, exc))
-        return None
+    # 2. Ratios (hỗ trợ cả dạng bảng ngang lẫn dạng itemCode/value)
+    needs_ratio = any(
+        summary.get(k) is None
+        for k in ("pe", "pb", "roe", "roa", "eps", "bvps", "net_margin", "debt_to_equity", "dividend_yield")
+    )
+    if not needs_ratio:
+        return
 
+    res = _http_get_json(
+        "https://finfo-api.vndirect.com.vn/v4/ratios",
+        params={"q": f"code:{symbol}", "size": 100, "page": 1, "sort": "-reportDate"},
+        referer=referer,
+        label="finance:VNDirect.ratios",
+        errors_out=errors,
+    )
+    rows = res.get("data") if isinstance(res, dict) else None
+    if not isinstance(rows, list) or not rows:
+        return
 
-def _fetch_finance_with_fallback(
-    symbol: str,
-    method_name: str,
-    errors_out: list[str],
-    stocks_cache: dict[str, Any | None],
-) -> tuple[pd.DataFrame | None, str | None]:
-    """Thử gọi stock.finance.<method_name> theo thứ tự nguồn ưu tiên (VCI -> TCBS -> MSN)."""
-    for src in _get_sources():
-        if src not in stocks_cache:
-            stocks_cache[src] = _get_vnstock_stock(symbol, source=src, errors_out=errors_out)
-        stock = stocks_cache[src]
-        if stock is None:
-            continue
+    sorted_rows = _sort_latest(rows)
+    sample = sorted_rows[0]
 
-        try:
-            finance_obj = getattr(stock, "finance", None)
-            method = getattr(finance_obj, method_name, None) if finance_obj is not None else None
-            if method is None:
-                errors_out.append(f"[finance:{src}.{method_name}] Nguồn không hỗ trợ hàm này")
+    # Trường hợp A: dạng dọc {ratioCode / itemCode, value}
+    if "value" in sample and ("ratioCode" in sample or "itemCode" in sample):
+        code_map: dict[str, tuple[str, ...]] = {
+            "pe": ("PRICE_TO_EARNINGS", "PE", "51001"),
+            "pb": ("PRICE_TO_BOOK", "PB", "51002"),
+            "roe": ("ROEA_TR_AVG5Q", "ROE", "52002"),
+            "roa": ("ROAA_TR_AVG5Q", "ROA", "52001"),
+            "eps": ("EPS_TR", "EPS", "51003"),
+            "bvps": ("BVPS_CR", "BVPS", "51004"),
+            "net_margin": ("NET_PROFIT_MARGIN", "ROS", "52006"),
+            "debt_to_equity": ("DEBT_TO_EQUITY", "D_TO_E", "53002"),
+            "dividend_yield": ("DIVIDEND_YIELD", "51006"),
+        }
+        for target_key, codes in code_map.items():
+            if summary.get(target_key) is not None:
                 continue
-        except Exception as exc:
-            errors_out.append(_format_exc(f"finance:{src}.{method_name}", exc))
-            continue
+            code_set = {c.upper() for c in codes}
+            vals: list[float] = []
+            for r in sorted_rows:
+                rc = str(r.get("ratioCode") or "").strip().upper()
+                ic = str(r.get("itemCode") or "").strip().upper()
+                if rc in code_set or ic in code_set:
+                    fval = _safe_float(r.get("value"))
+                    if fval is not None:
+                        vals.append(fval)
+            if vals:
+                val = vals[0]
+                if target_key in ("roe", "roa", "net_margin"):
+                    val = _scale_percent(val, vals, threshold=1.5)
+                elif target_key == "dividend_yield":
+                    val = _scale_percent(val, vals, threshold=0.5)
+                summary[target_key] = val
+        return
 
-        df = _safe_call_finance(
-            method,
-            label=f"finance:{src}.{method_name}",
-            errors_out=errors_out,
-            period="year",
-            lang="en",
-            dropna=True,
-        )
-        if df is not None and not df.empty:
-            return df, src
-    return None, None
+    # Trường hợp B: dạng ngang {priceToEarning, priceToBook, roe, ...}
+    if summary.get("pe") is None:
+        summary["pe"], _ = _pick_from_rows(sorted_rows, ("priceToEarning", "pe"))
+    if summary.get("pb") is None:
+        summary["pb"], _ = _pick_from_rows(sorted_rows, ("priceToBook", "pb"))
+    if summary.get("eps") is None:
+        summary["eps"], _ = _pick_from_rows(sorted_rows, ("earningPerShare", "eps"))
+    if summary.get("bvps") is None:
+        summary["bvps"], _ = _pick_from_rows(sorted_rows, ("bookValuePerShare", "bvps"))
+    if summary.get("debt_to_equity") is None:
+        summary["debt_to_equity"], _ = _pick_from_rows(sorted_rows, ("debtOnEquity", "debtToEquity"))
+
+    if summary.get("roe") is None:
+        val, ser = _pick_from_rows(sorted_rows, ("roe",))
+        summary["roe"] = _scale_percent(val, ser, threshold=1.5)
+    if summary.get("roa") is None:
+        val, ser = _pick_from_rows(sorted_rows, ("roa",))
+        summary["roa"] = _scale_percent(val, ser, threshold=1.0)
+    if summary.get("net_margin") is None:
+        val, ser = _pick_from_rows(sorted_rows, ("netProfitMargin", "postTaxMargin"))
+        summary["net_margin"] = _scale_percent(val, ser, threshold=1.5)
+    if summary.get("dividend_yield") is None:
+        val, ser = _pick_from_rows(sorted_rows, ("dividendYield", "dividend"))
+        summary["dividend_yield"] = _scale_percent(val, ser, threshold=0.5)
 
 
 @_cached(ttl=CACHE_TTL)
 def get_financial_summary(ticker: str) -> dict[str, Any]:
-    """Lấy tóm tắt chỉ số tài chính theo hợp đồng khóa cứng (ưu tiên VCI, dự phòng TCBS/MSN)."""
+    """Lấy tóm tắt các chỉ số tài chính theo hợp đồng khóa cứng qua HTTP API trực tiếp."""
     symbol = _normalize_ticker(ticker)
     summary = _empty_financial_summary(symbol)
     errors: list[str] = []
@@ -703,202 +717,26 @@ def get_financial_summary(ticker: str) -> dict[str, Any]:
         _record_errors(symbol, "finance", [f"[finance] Mã không hợp lệ: {ticker!r}"])
         return summary
 
-    stocks_cache: dict[str, Any | None] = {}
+    # Ưu tiên TCBS REST API, sau đó tự bù phần thiếu bằng VNDirect REST API
+    _fill_from_tcbs(symbol, summary, errors)
 
-    # 1. Ngành (thử theo thứ tự nguồn)
-    for src in _get_sources():
-        if src not in stocks_cache:
-            stocks_cache[src] = _get_vnstock_stock(symbol, source=src, errors_out=errors)
-        stock = stocks_cache[src]
-        if stock is None:
-            continue
-        industry = _extract_industry(stock, src, errors)
-        if industry:
-            summary["industry"] = industry
-            break
+    numeric_keys = (
+        "pe",
+        "pb",
+        "roe",
+        "roa",
+        "eps",
+        "bvps",
+        "revenue",
+        "net_profit",
+        "net_margin",
+        "debt_to_equity",
+        "dividend_yield",
+    )
+    if not summary.get("industry") or any(summary.get(k) is None for k in numeric_keys):
+        _fill_from_vndirect(symbol, summary, errors)
 
-    # 2. Chỉ số tài chính (ratio) — hỗ trợ cả tên cột phẳng (TCBS) & MultiIndex (VCI)
-    ratio_aliases = {
-        "pe": ["price_to_earning", "p_e", "p/e", "pe"],
-        "pb": ["price_to_book", "p_b", "p/b", "pb"],
-        "roe": ["roe", "return_on_equity", "roe_%"],
-        "roa": ["roa", "return_on_assets", "roa_%"],
-        "eps": ["earning_per_share", "eps_vnd", "eps"],
-        "bvps": ["book_value_per_share", "bvps_vnd", "bvps"],
-        "net_margin": [
-            "post_tax_margin",
-            "net_profit_margin",
-            "net_margin",
-            "biên_lợi_nhuận_ròng",
-            "bien_loi_nhuan_rong",
-            "tỷ_suất_lợi_nhuận_sau_thuế",
-        ],
-        "debt_to_equity": [
-            "debt_on_equity",
-            "debt_to_equity",
-            "debt_equity",
-            "d_e",
-            "nợ_trên_vốn_chủ_sở_hữu",
-            "no_tren_von_chu_so_huu",
-        ],
-        "dividend_yield": [
-            "dividend_yield",
-            "dividend",
-            "ty_suat_co_tuc",
-            "tỷ_suất_cổ_tức",
-            "cổ_tức",
-        ],
-    }
-
-    ratio_df, ratio_src = _fetch_finance_with_fallback(symbol, "ratio", errors, stocks_cache)
-    if ratio_df is not None:
-        try:
-            if _is_tidy_format(ratio_df):
-                extracted, _ = _extract_from_tidy_df(ratio_df, ratio_aliases)
-                norm_ratio_df = None
-            else:
-                extracted, norm_ratio_df = _extract_from_wide_df(ratio_df, ratio_aliases)
-
-            summary["pe"] = extracted.get("pe")
-            summary["pb"] = extracted.get("pb")
-            summary["eps"] = extracted.get("eps")
-            summary["bvps"] = extracted.get("bvps")
-            summary["debt_to_equity"] = extracted.get("debt_to_equity")
-
-            summary["roe"] = _normalize_percent_scale(
-                extracted.get("roe"), norm_ratio_df, ratio_aliases["roe"], threshold=1.5
-            )
-            summary["roa"] = _normalize_percent_scale(
-                extracted.get("roa"), norm_ratio_df, ratio_aliases["roa"], threshold=1.0
-            )
-            summary["net_margin"] = _normalize_percent_scale(
-                extracted.get("net_margin"), norm_ratio_df, ratio_aliases["net_margin"], threshold=1.5
-            )
-            summary["dividend_yield"] = _normalize_percent_scale(
-                extracted.get("dividend_yield"), norm_ratio_df, ratio_aliases["dividend_yield"], threshold=0.5
-            )
-        except Exception as exc:
-            errors.append(_format_exc(f"finance:{ratio_src}.ratio.parse", exc))
-            logger.warning("Lỗi đọc bảng ratio %s (%s): %s", symbol, ratio_src, exc)
-
-    # 3. Kết quả kinh doanh (income_statement)
-    income_aliases = {
-        "revenue": [
-            "net_sales",
-            "net_revenue",
-            "revenue",
-            "revenue_bn_vnd",
-            "is_net_revenue",
-            "doanh_thu_thuần",
-            "doanh_thu_thuan",
-            "doanh_thu",
-            "tổng_thu_nhập_hoạt_động",
-        ],
-        "net_profit": [
-            "attribute_to_parent_company",
-            "attributable_to_parent_company",
-            "net_profit_for_the_year",
-            "net_profit_after_tax",
-            "post_tax_profit",
-            "is_net_profit_after_tax",
-            "net_profit",
-            "lợi_nhuận_sau_thuế_của_cổ_đông_công_ty_mẹ",
-            "lợi_nhuận_sau_thuế",
-            "loi_nhuan_sau_thue",
-            "lợi_nhuận_ròng",
-        ],
-    }
-    income_unit: str | None = None
-    income_df, income_src = _fetch_finance_with_fallback(symbol, "income_statement", errors, stocks_cache)
-    if income_df is not None:
-        try:
-            if _is_tidy_format(income_df):
-                extracted, income_unit = _extract_from_tidy_df(income_df, income_aliases)
-            else:
-                extracted, _ = _extract_from_wide_df(income_df, income_aliases)
-            summary["revenue"] = extracted.get("revenue")
-            summary["net_profit"] = extracted.get("net_profit")
-        except Exception as exc:
-            errors.append(_format_exc(f"finance:{income_src}.income_statement.parse", exc))
-            logger.warning("Lỗi đọc báo cáo KQKD %s (%s): %s", symbol, income_src, exc)
-
-    # 4. Bảng cân đối kế toán (balance_sheet)
-    balance_aliases = {
-        "total_debt": [
-            "total_debt",
-            "debt",
-            "bs_total_debt",
-            "liabilities",
-            "tổng_nợ_vay",
-            "tong_no_vay",
-            "nợ_phải_trả",
-            "no_phai_tra",
-        ],
-        "short_debt": [
-            "short_debt",
-            "short_term_debt",
-            "short_term_borrowings",
-            "vay_và_nợ_thuê_tài_chính_ngắn_hạn",
-            "nợ_ngắn_hạn",
-        ],
-        "long_debt": [
-            "long_debt",
-            "long_term_debt",
-            "long_term_borrowings",
-            "vay_và_nợ_thuê_tài_chính_dài_hạn",
-            "nợ_dài_hạn",
-        ],
-        "equity": [
-            "owners_equity",
-            "owner_s_equity",
-            "total_equity",
-            "equity",
-            "bs_equity",
-            "vốn_chủ_sở_hữu",
-            "von_chu_so_huu",
-        ],
-    }
-    balance_unit: str | None = None
-    balance_df, balance_src = _fetch_finance_with_fallback(symbol, "balance_sheet", errors, stocks_cache)
-    if balance_df is not None:
-        try:
-            if _is_tidy_format(balance_df):
-                extracted, balance_unit = _extract_from_tidy_df(balance_df, balance_aliases)
-            else:
-                extracted, _ = _extract_from_wide_df(balance_df, balance_aliases)
-
-            total_debt = extracted.get("total_debt")
-            if total_debt is None:
-                s_debt = extracted.get("short_debt")
-                l_debt = extracted.get("long_debt")
-                if s_debt is not None or l_debt is not None:
-                    total_debt = (s_debt or 0.0) + (l_debt or 0.0)
-
-            summary["total_debt"] = total_debt
-            summary["equity"] = extracted.get("equity")
-        except Exception as exc:
-            errors.append(_format_exc(f"finance:{balance_src}.balance_sheet.parse", exc))
-            logger.warning("Lỗi đọc bảng CĐKT %s (%s): %s", symbol, balance_src, exc)
-
-    # 5. Quy đổi thống nhất đơn vị tiền tệ quy mô lớn (doanh thu, LNST, nợ, VCSH) về VND
-    unit_hint = " ".join(u for u in (income_unit, balance_unit) if u)
-    money_keys = ("revenue", "net_profit", "total_debt", "equity")
-    scale = 1.0
-    if "tỷ" in unit_hint or "billion" in unit_hint:
-        scale = 1e9
-    elif "triệu" in unit_hint or "million" in unit_hint:
-        scale = 1e6
-    else:
-        magnitudes = [abs(summary[k]) for k in money_keys if summary[k] is not None and summary[k] != 0]
-        if magnitudes and max(magnitudes) < 1e8:
-            scale = 1e9
-
-    if scale != 1.0:
-        for k in money_keys:
-            if summary[k] is not None:
-                summary[k] = summary[k] * scale
-
-    # 6. Tính bù chỉ số còn thiếu (chặn chia cho 0, giữ None nếu thiếu dữ liệu)
+    # Tính bù chỉ số còn thiếu (chặn chia cho 0)
     if (
         summary["net_margin"] is None
         and summary["net_profit"] is not None
@@ -915,5 +753,10 @@ def get_financial_summary(ticker: str) -> dict[str, Any]:
     ):
         summary["debt_to_equity"] = summary["total_debt"] / summary["equity"]
 
-    _record_errors(symbol, "finance", errors)
+    # Chỉ giữ danh sách lỗi nếu thực sự vẫn thiếu dữ liệu số
+    if any(summary.get(k) is not None for k in numeric_keys):
+        _record_errors(symbol, "finance", [])
+    else:
+        _record_errors(symbol, "finance", errors)
+
     return summary
