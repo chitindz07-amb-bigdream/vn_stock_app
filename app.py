@@ -8,10 +8,23 @@ import re
 import pandas as pd
 import streamlit as st
 
-from config import DEFAULT_TICKERS, GEMINI_API_KEY, GEMINI_MODEL, PAGE_CONFIG, get_gemini_api_key
+from config import (
+    DATA_SOURCE,
+    DEFAULT_TICKERS,
+    FALLBACK_SOURCES,
+    GEMINI_API_KEY,
+    GEMINI_MODEL,
+    PAGE_CONFIG,
+    get_gemini_api_key,
+)
 from modules.ai_chat import ChatBot, build_stock_context
 from modules.charts import price_chart
-from modules.data_loader import get_financial_summary, get_stock_history
+from modules.data_loader import (
+    get_financial_summary,
+    get_last_errors,
+    get_stock_history,
+    get_vnstock_version,
+)
 from modules.metrics import compute_metrics, fmt, metrics_table_html
 
 st.set_page_config(**PAGE_CONFIG)
@@ -164,8 +177,10 @@ def _on_search_change() -> None:
 
 # -------------------- HEADER & SEARCH --------------------
 st.markdown('<div class="hero-title">📈 Phân tích cổ phiếu Việt Nam</div>', unsafe_allow_html=True)
+_SOURCES_LABEL = " → ".join(FALLBACK_SOURCES)
 st.markdown(
-    '<div class="hero-sub">Phong cách đầu tư giá trị Warren Buffett · Dữ liệu TCBS (vnstock) · Trợ lý AI Google Gemini</div>',
+    f'<div class="hero-sub">Phong cách đầu tư giá trị Warren Buffett · '
+    f'Dữ liệu {html.escape(_SOURCES_LABEL)} (vnstock) · Trợ lý AI Google Gemini</div>',
     unsafe_allow_html=True,
 )
 
@@ -216,35 +231,54 @@ active_range = st.session_state.get("chart_range", "1Y")
 if active_range not in chart_range_options:
     active_range = "1Y"
 
-with st.spinner(f"Đang tải dữ liệu {ticker} từ TCBS..."):
+top_level_exceptions: list[Exception] = []
+with st.spinner(f"Đang tải dữ liệu {ticker} (ưu tiên {DATA_SOURCE})..."):
     try:
         price_df = get_stock_history(ticker, active_range)
-    except Exception:
+    except Exception as exc:
+        top_level_exceptions.append(exc)
         price_df = pd.DataFrame(columns=["Date", "Open", "High", "Low", "Close", "Volume"])
 
     try:
         fin_summary = get_financial_summary(ticker)
-    except Exception:
+    except Exception as exc:
+        top_level_exceptions.append(exc)
         fin_summary = {"ticker": ticker}
 
 metrics = compute_metrics(ticker, price_df, fin_summary)
+loader_errors = get_last_errors(ticker)
 
 # Xác định trường hợp mã không tồn tại / API lỗi / dữ liệu rỗng
 has_price = isinstance(price_df, pd.DataFrame) and not price_df.empty
 numeric_fin_keys = ("pe", "pb", "roe", "roa", "eps", "bvps", "revenue", "net_profit", "debt_to_equity", "dividend_yield")
 has_fin = any(metrics.get(k) is not None for k in numeric_fin_keys)
 
+
+def _render_debug_errors(expanded: bool = False) -> None:
+    if not loader_errors and not top_level_exceptions:
+        return
+    with st.expander("🔍 Chi tiết lỗi kỹ thuật (debug)", expanded=expanded):
+        st.caption(f"Phiên bản `vnstock`: **`{get_vnstock_version()}`** · Thứ tự nguồn: `{_SOURCES_LABEL}`")
+        if loader_errors:
+            st.code("\n".join(loader_errors), language="text")
+        for exc in top_level_exceptions:
+            st.exception(exc)
+
+
 if not has_price and not has_fin:
     st.error(
-        f"❌ Không tìm thấy dữ liệu cho mã **`{ticker}`** (mã không tồn tại trên TCBS, API vnstock tạm lỗi, "
-        f"hoặc đang chạm giới hạn truy cập). Vui lòng kiểm tra lại mã hoặc thử lại sau ít phút."
+        f"❌ Không tìm thấy dữ liệu cho mã **`{ticker}`** qua các nguồn `{_SOURCES_LABEL}` "
+        f"(mã không tồn tại, máy chủ nước ngoài bị chặn, API `vnstock` đổi chuẩn hoặc chạm giới hạn truy cập)."
     )
+    _render_debug_errors(expanded=True)
     st.stop()
 
 if not has_price:
-    st.warning(f"⚠️ Tạm thời chưa lấy được dữ liệu giá của **`{ticker}`** từ TCBS. Các chỉ số tài chính vẫn được hiển thị bên dưới.")
+    st.warning(f"⚠️ Tạm thời chưa lấy được dữ liệu giá của **`{ticker}`**. Các chỉ số tài chính vẫn được hiển thị bên dưới.")
+    _render_debug_errors(expanded=False)
 elif not has_fin:
-    st.warning(f"⚠️ Tạm thời chưa lấy được đầy đủ báo cáo tài chính của **`{ticker}`** từ TCBS. Biểu đồ giá vẫn sẵn sàng.")
+    st.warning(f"⚠️ Tạm thời chưa lấy được đầy đủ báo cáo tài chính của **`{ticker}`**. Biểu đồ giá vẫn sẵn sàng.")
+    _render_debug_errors(expanded=False)
 
 # -------------------- HEADER KPI ROW --------------------
 industry_label = html.escape(str(metrics.get("industry") or "Chưa rõ ngành"))
@@ -450,7 +484,7 @@ with tab_ai:
             st.session_state["chat_messages"] = st.session_state["chat_messages"][-20:]
 
 st.markdown(
-    '<div class="disclaimer">Dữ liệu lấy từ nguồn TCBS thông qua vnstock (cache 1 giờ). '
+    f'<div class="disclaimer">Dữ liệu lấy từ nguồn {html.escape(_SOURCES_LABEL)} thông qua vnstock (cache 1 giờ). '
     'Thông tin và phân tích AI chỉ mang tính tham khảo, không phải khuyến nghị đầu tư.</div>',
     unsafe_allow_html=True,
 )

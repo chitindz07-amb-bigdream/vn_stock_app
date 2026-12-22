@@ -39,4 +39,5 @@ GEMINI_MODEL = "gemini-2.5-flash"
 CACHE_TTL = 3600  # giây (1 giờ)
 
 VALID_PERIODS = ["1W", "1M", "3M", "6M", "1Y", "2Y", "5Y", "MAX"]
-DATA_SOURCE = "TCBS"
+DATA_SOURCE = "VCI"
+FALLBACK_SOURCES = ["VCI", "TCBS", "MSN"]
