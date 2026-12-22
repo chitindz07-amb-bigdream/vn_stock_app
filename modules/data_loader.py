@@ -1,4 +1,4 @@
-"""Data loader module using vnstock (source='TCBS') with thread-safe TTL caching."""
+"""Data loader module using vnstock (primary='VCI', fallback='TCBS'/'MSN') with TTL caching and error capture."""
 
 from __future__ import annotations
 
@@ -9,11 +9,12 @@ import math
 import re
 import threading
 import time
+import traceback
 from typing import Any, Callable
 
 import pandas as pd
 
-from config import CACHE_TTL, DATA_SOURCE, VALID_PERIODS
+from config import CACHE_TTL, DATA_SOURCE, FALLBACK_SOURCES, VALID_PERIODS
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +24,67 @@ _TICKER_PATTERN = re.compile(r"^[A-Z0-9]{2,10}$")
 # Cache lưu theo khóa (module, qualname, args, sorted_kwargs) -> (expire_ts, value)
 _CACHE: dict[tuple[Any, ...], tuple[float, Any]] = {}
 _CACHE_LOCK = threading.Lock()
+
+# Lưu chi tiết lỗi kỹ thuật gần nhất theo từng mã (để UI hiển thị debug rõ ràng)
+_LAST_ERRORS: dict[str, dict[str, list[str]]] = {}
+_ERRORS_LOCK = threading.Lock()
+
+
+def _record_errors(ticker: str, bucket: str, errors_list: list[str]) -> None:
+    """Lưu danh sách lỗi gần nhất cho một mã & nhóm dữ liệu (price/finance)."""
+    sym = _normalize_ticker(ticker)
+    with _ERRORS_LOCK:
+        entry = _LAST_ERRORS.setdefault(sym, {})
+        entry[bucket] = list(errors_list)
+
+
+def get_last_errors(ticker: str | None = None) -> list[str]:
+    """Trả về danh sách thông báo lỗi kỹ thuật gần nhất cho UI debug."""
+    with _ERRORS_LOCK:
+        if ticker is None:
+            merged: list[str] = []
+            for buckets in _LAST_ERRORS.values():
+                for errs in buckets.values():
+                    merged.extend(errs)
+            return merged
+        sym = _normalize_ticker(ticker)
+        buckets = _LAST_ERRORS.get(sym, {})
+        merged = []
+        for errs in buckets.values():
+            merged.extend(errs)
+        return merged
+
+
+def get_vnstock_version() -> str:
+    """Trả về phiên bản thư viện vnstock đang cài trên môi trường."""
+    try:
+        import importlib.metadata as meta
+
+        return meta.version("vnstock")
+    except Exception:
+        try:
+            import vnstock
+
+            return str(getattr(vnstock, "__version__", "unknown"))
+        except Exception as exc:
+            return f"không import được vnstock ({type(exc).__name__}: {exc})"
+
+
+def _get_sources() -> list[str]:
+    """Trả về danh sách nguồn dữ liệu theo thứ tự ưu tiên, không trùng lặp."""
+    ordered: list[str] = []
+    for src in [DATA_SOURCE, *FALLBACK_SOURCES]:
+        s = (src or "").strip().upper()
+        if s and s not in ordered:
+            ordered.append(s)
+    return ordered or ["VCI", "TCBS", "MSN"]
+
+
+def _format_exc(prefix: str, exc: Exception) -> str:
+    """Định dạng ngắn gọn exception + dòng cuối traceback để người dùng dễ debug."""
+    tb_lines = traceback.format_exception_only(type(exc), exc)
+    short = "".join(tb_lines).strip()
+    return f"[{prefix}] {short}"
 
 
 def _make_cache_key(func: Callable[..., Any], args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, ...]:
@@ -58,7 +120,14 @@ def _cached(ttl: int = CACHE_TTL) -> Callable[[Callable[..., Any]], Callable[...
 
             # Nếu dữ liệu rỗng / lỗi, cache ngắn để tránh gọi dồn rate-limit nhưng vẫn sớm thử lại
             is_empty = result is None or (isinstance(result, pd.DataFrame) and result.empty)
-            effective_ttl = min(ttl, 60) if is_empty else ttl
+            if isinstance(result, dict):
+                numeric_vals = [
+                    v
+                    for k, v in result.items()
+                    if k not in ("ticker", "industry") and v is not None
+                ]
+                is_empty = len(numeric_vals) == 0
+            effective_ttl = min(ttl, 30) if is_empty else ttl
 
             with _CACHE_LOCK:
                 if isinstance(result, pd.DataFrame):
@@ -75,9 +144,11 @@ def _cached(ttl: int = CACHE_TTL) -> Callable[[Callable[..., Any]], Callable[...
 
 
 def clear_cache() -> None:
-    """Xóa toàn bộ cache trong bộ nhớ."""
+    """Xóa toàn bộ cache trong bộ nhớ và lỗi cũ."""
     with _CACHE_LOCK:
         _CACHE.clear()
+    with _ERRORS_LOCK:
+        _LAST_ERRORS.clear()
 
 
 def _normalize_ticker(ticker: str | None) -> str:
@@ -129,9 +200,7 @@ def _empty_financial_summary(ticker: str) -> dict[str, Any]:
 
 def _safe_float(value: Any) -> float | None:
     """Chuyển đổi giá trị sang float an toàn; trả None nếu thiếu/NaN/inf."""
-    if value is None:
-        return None
-    if isinstance(value, bool):
+    if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         fval = float(value)
@@ -161,13 +230,13 @@ def _norm_key(name: Any) -> str:
     else:
         joined = str(name)
     text = joined.strip().lower()
-    text = re.sub(r"[\s\-/()]+", "_", text)
+    text = re.sub(r"[\s\-/()%]+", "_", text)
     text = re.sub(r"_+", "_", text).strip("_")
     return text
 
 
 def _flatten_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Làm phẳng MultiIndex columns nếu có và chuẩn hóa về str."""
+    """Làm phẳng MultiIndex columns (đặc biệt ở nguồn VCI) và chuẩn hóa về str."""
     out = df.copy()
     if isinstance(out.columns, pd.MultiIndex):
         out.columns = [
@@ -179,14 +248,17 @@ def _flatten_columns(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _get_vnstock_stock(symbol: str) -> Any | None:
-    """Khởi tạo đối tượng vnstock stock với nguồn TCBS, bọc lỗi an toàn."""
+def _get_vnstock_stock(symbol: str, source: str, errors_out: list[str] | None = None) -> Any | None:
+    """Khởi tạo đối tượng vnstock stock theo nguồn chỉ định, ghi nhận lỗi gốc."""
     try:
         from vnstock import Vnstock
 
-        return Vnstock().stock(symbol=symbol, source=DATA_SOURCE)
+        return Vnstock().stock(symbol=symbol, source=source)
     except Exception as exc:
-        logger.warning("Không thể khởi tạo vnstock cho mã %s: %s", symbol, exc)
+        msg = _format_exc(f"init:{source}", exc)
+        logger.warning("%s (%s)", msg, symbol)
+        if errors_out is not None:
+            errors_out.append(msg)
         return None
 
 
@@ -213,131 +285,145 @@ def _period_to_dates(period: str) -> tuple[str, str]:
     return start_date.strftime("%Y-%m-%d"), today.strftime("%Y-%m-%d")
 
 
+def _normalize_price_df(raw_df: pd.DataFrame, period_key: str) -> pd.DataFrame:
+    """Chuẩn hóa DataFrame lịch sử giá về các cột Date, Open, High, Low, Close, Volume."""
+    df = _flatten_columns(raw_df)
+
+    col_map = {
+        "time": "Date",
+        "date": "Date",
+        "ngay": "Date",
+        "ngày": "Date",
+        "ngay_giao_dich": "Date",
+        "ngày_giao_dịch": "Date",
+        "tradingdate": "Date",
+        "trading_date": "Date",
+        "open": "Open",
+        "mo_cua": "Open",
+        "mở_cửa": "Open",
+        "gia_mo_cua": "Open",
+        "giá_mở_cửa": "Open",
+        "high": "High",
+        "cao": "High",
+        "cao_nhat": "High",
+        "cao_nhất": "High",
+        "gia_cao_nhat": "High",
+        "giá_cao_nhất": "High",
+        "low": "Low",
+        "thap": "Low",
+        "thấp": "Low",
+        "thap_nhat": "Low",
+        "thấp_nhất": "Low",
+        "gia_thap_nhat": "Low",
+        "giá_thấp_nhất": "Low",
+        "close": "Close",
+        "dong_cua": "Close",
+        "đóng_cửa": "Close",
+        "gia_dong_cua": "Close",
+        "giá_đóng_cửa": "Close",
+        "volume": "Volume",
+        "vol": "Volume",
+        "khoi_luong": "Volume",
+        "khối_lượng": "Volume",
+        "klgd": "Volume",
+    }
+
+    rename_dict: dict[str, str] = {}
+    used_targets: set[str] = set()
+    for col in df.columns:
+        target = col_map.get(_norm_key(col))
+        if target and target not in used_targets:
+            rename_dict[col] = target
+            used_targets.add(target)
+
+    df = df.rename(columns=rename_dict)
+
+    if "Date" not in df.columns or "Close" not in df.columns:
+        return _empty_price_df()
+
+    for col in _PRICE_COLUMNS:
+        if col not in df.columns:
+            df[col] = float("nan") if col != "Date" else pd.NaT
+
+    df = df[_PRICE_COLUMNS].copy()
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    for num_col in ("Open", "High", "Low", "Close", "Volume"):
+        df[num_col] = pd.to_numeric(df[num_col], errors="coerce").astype("float64")
+
+    df = df.dropna(subset=["Date", "Close"])
+    if df.empty:
+        return _empty_price_df()
+
+    if getattr(df["Date"].dt, "tz", None) is not None:
+        df["Date"] = df["Date"].dt.tz_convert(None)
+
+    df = df.sort_values("Date").drop_duplicates(subset=["Date"], keep="last").reset_index(drop=True)
+
+    if period_key == "1W" and len(df) > 7:
+        cutoff = df["Date"].max() - pd.Timedelta(days=7)
+        df = df[df["Date"] >= cutoff].reset_index(drop=True)
+
+    # VCI/TCBS lịch sử giá thường trả đơn vị nghìn đồng (vd: 27.5 thay vì 27500)
+    median_close = _safe_float(df["Close"].median())
+    if median_close is not None and 0 < median_close < 1000:
+        for price_col in ("Open", "High", "Low", "Close"):
+            df[price_col] = df[price_col] * 1000.0
+
+    return df
+
+
 @_cached(ttl=CACHE_TTL)
 def get_stock_history(ticker: str, period: str = "1Y") -> pd.DataFrame:
-    """Lấy lịch sử giá cổ phiếu từ TCBS và chuẩn hóa cột theo hợp đồng."""
+    """Lấy lịch sử giá cổ phiếu, ưu tiên VCI và tự động dự phòng sang TCBS / MSN."""
     symbol = _normalize_ticker(ticker)
+    errors: list[str] = []
     if not _is_valid_ticker(symbol):
+        _record_errors(symbol, "price", [f"[price] Mã không hợp lệ: {ticker!r}"])
         return _empty_price_df()
 
     period_key = (period or "1Y").strip().upper()
     if period_key not in VALID_PERIODS:
         period_key = "1Y"
 
-    stock = _get_vnstock_stock(symbol)
-    if stock is None:
-        return _empty_price_df()
-
     start_str, end_str = _period_to_dates(period_key)
 
-    try:
-        raw_df = stock.quote.history(start=start_str, end=end_str, interval="1D")
-    except Exception as exc:
-        logger.warning("Lỗi lấy lịch sử giá %s (%s): %s", symbol, period_key, exc)
-        return _empty_price_df()
+    for src in _get_sources():
+        stock = _get_vnstock_stock(symbol, source=src, errors_out=errors)
+        if stock is None:
+            continue
 
-    if raw_df is None or not isinstance(raw_df, pd.DataFrame) or raw_df.empty:
-        return _empty_price_df()
+        try:
+            raw_df = stock.quote.history(start=start_str, end=end_str, interval="1D")
+        except Exception as exc:
+            errors.append(_format_exc(f"price:{src}.quote.history", exc))
+            logger.warning("Lỗi lấy lịch sử giá %s từ %s (%s): %s", symbol, src, period_key, exc)
+            continue
 
-    try:
-        df = _flatten_columns(raw_df)
+        if raw_df is None or not isinstance(raw_df, pd.DataFrame) or raw_df.empty:
+            errors.append(f"[price:{src}.quote.history] Trả về DataFrame rỗng")
+            continue
 
-        # Map tên cột tiếng Việt / tiếng Anh / biến thể -> tên chuẩn
-        col_map = {
-            "time": "Date",
-            "date": "Date",
-            "ngay": "Date",
-            "ngày": "Date",
-            "ngay_giao_dich": "Date",
-            "ngày_giao_dịch": "Date",
-            "tradingdate": "Date",
-            "trading_date": "Date",
-            "open": "Open",
-            "mo_cua": "Open",
-            "mở_cửa": "Open",
-            "gia_mo_cua": "Open",
-            "giá_mở_cửa": "Open",
-            "high": "High",
-            "cao": "High",
-            "cao_nhat": "High",
-            "cao_nhất": "High",
-            "gia_cao_nhat": "High",
-            "giá_cao_nhất": "High",
-            "low": "Low",
-            "thap": "Low",
-            "thấp": "Low",
-            "thap_nhat": "Low",
-            "thấp_nhất": "Low",
-            "gia_thap_nhat": "Low",
-            "giá_thấp_nhất": "Low",
-            "close": "Close",
-            "dong_cua": "Close",
-            "đóng_cửa": "Close",
-            "gia_dong_cua": "Close",
-            "giá_đóng_cửa": "Close",
-            "volume": "Volume",
-            "vol": "Volume",
-            "khoi_luong": "Volume",
-            "khối_lượng": "Volume",
-            "klgd": "Volume",
-        }
+        try:
+            norm_df = _normalize_price_df(raw_df, period_key)
+            if not norm_df.empty:
+                _record_errors(symbol, "price", [])
+                return norm_df
+            errors.append(
+                f"[price:{src}.normalize] Không khớp cột Date/Close (cột gốc: {list(raw_df.columns)[:8]})"
+            )
+        except Exception as exc:
+            errors.append(_format_exc(f"price:{src}.normalize", exc))
+            logger.warning("Lỗi chuẩn hóa dữ liệu giá %s (%s): %s", symbol, src, exc)
 
-        rename_dict: dict[str, str] = {}
-        used_targets: set[str] = set()
-        for col in df.columns:
-            target = col_map.get(_norm_key(col))
-            if target and target not in used_targets:
-                rename_dict[col] = target
-                used_targets.add(target)
-
-        df = df.rename(columns=rename_dict)
-
-        if "Date" not in df.columns or "Close" not in df.columns:
-            return _empty_price_df()
-
-        # Đảm bảo đủ cột theo hợp đồng
-        for col in _PRICE_COLUMNS:
-            if col not in df.columns:
-                df[col] = float("nan") if col != "Date" else pd.NaT
-
-        df = df[_PRICE_COLUMNS].copy()
-        df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
-        for num_col in ("Open", "High", "Low", "Close", "Volume"):
-            df[num_col] = pd.to_numeric(df[num_col], errors="coerce").astype("float64")
-
-        df = df.dropna(subset=["Date", "Close"])
-        if df.empty:
-            return _empty_price_df()
-
-        # Bỏ timezone nếu có để Plotly và phép so sánh ngày ổn định
-        if getattr(df["Date"].dt, "tz", None) is not None:
-            df["Date"] = df["Date"].dt.tz_convert(None)
-
-        df = df.sort_values("Date").drop_duplicates(subset=["Date"], keep="last").reset_index(drop=True)
-
-        # Cắt lại đúng số phiên/ngày gần nhất cho 1W (vì start_str lấy dư ngày nghỉ)
-        if period_key == "1W" and len(df) > 7:
-            cutoff = df["Date"].max() - pd.Timedelta(days=7)
-            df = df[df["Date"] >= cutoff].reset_index(drop=True)
-
-        # TCBS lịch sử giá thường trả đơn vị nghìn đồng (vd: 65.2 thay vì 65200)
-        # Quy đổi về VND để khớp EPS/BVPS/Fair Value
-        median_close = _safe_float(df["Close"].median())
-        if median_close is not None and 0 < median_close < 1000:
-            for price_col in ("Open", "High", "Low", "Close"):
-                df[price_col] = df[price_col] * 1000.0
-
-        return df
-    except Exception as exc:
-        logger.warning("Lỗi chuẩn hóa dữ liệu giá %s: %s", symbol, exc)
-        return _empty_price_df()
+    _record_errors(symbol, "price", errors)
+    return _empty_price_df()
 
 
 def _extract_from_wide_df(
     df: pd.DataFrame,
     alias_map: dict[str, list[str]],
 ) -> tuple[dict[str, float | None], pd.DataFrame | None]:
-    """Trích xuất giá trị từ DataFrame bảng ngang (mỗi dòng = 1 kỳ báo cáo)."""
+    """Trích xuất giá trị từ DataFrame bảng ngang (hỗ trợ cả cột MultiIndex đã flatten của VCI)."""
     out: dict[str, float | None] = {k: None for k in alias_map}
     if df is None or not isinstance(df, pd.DataFrame) or df.empty:
         return out, None
@@ -349,12 +435,17 @@ def _extract_from_wide_df(
         if nk not in norm_col_lookup:
             norm_col_lookup[nk] = col
 
-    # Sắp xếp lấy kỳ mới nhất (thường là dòng đầu trên TCBS hoặc theo cột year/year_report)
-    sort_cols = [
-        norm_col_lookup[k]
-        for k in ("year_report", "year", "năm", "quarter", "quý", "period", "kỳ")
-        if k in norm_col_lookup
-    ]
+    # Sắp xếp lấy kỳ mới nhất (năm/quý giảm dần)
+    sort_cols: list[str] = []
+    for k in ("year_report", "year", "năm", "meta_yearreport", "meta_year", "quarter", "quý", "period", "kỳ"):
+        if k in norm_col_lookup and norm_col_lookup[k] not in sort_cols:
+            sort_cols.append(norm_col_lookup[k])
+    if not sort_cols:
+        for nk, orig_col in norm_col_lookup.items():
+            if nk.endswith("_yearreport") or nk.endswith("_year") or nk == "nam":
+                sort_cols.append(orig_col)
+                break
+
     if sort_cols:
         try:
             temp = norm_df.copy()
@@ -366,13 +457,25 @@ def _extract_from_wide_df(
 
     for target_key, aliases in alias_map.items():
         matched_col = None
+        # 1) Khớp chính xác
         for alias in aliases:
             na = _norm_key(alias)
             if na in norm_col_lookup:
                 matched_col = norm_col_lookup[na]
                 break
+        # 2) Khớp phần đuôi sau dấu '_' (rất hữu ích cho VCI MultiIndex đã flatten: vd "chi_tieu_dinh_gia_p_e")
         if matched_col is None:
-            # Tìm khớp chứa chuỗi con (chỉ khi không trùng với từ khóa gây nhầm)
+            for alias in aliases:
+                na = _norm_key(alias)
+                if len(na) >= 3:
+                    for nk, orig_col in norm_col_lookup.items():
+                        if nk == na or nk.endswith(f"_{na}"):
+                            matched_col = orig_col
+                            break
+                if matched_col is not None:
+                    break
+        # 3) Khớp chứa chuỗi con (chỉ áp dụng cho từ khóa đủ dài để tránh khớp nhầm)
+        if matched_col is None:
             for alias in aliases:
                 na = _norm_key(alias)
                 if len(na) >= 5:
@@ -385,7 +488,6 @@ def _extract_from_wide_df(
         if matched_col is None:
             continue
 
-        # Lấy giá trị hợp lệ đầu tiên (kỳ mới nhất có dữ liệu)
         for val in norm_df[matched_col].tolist():
             fval = _safe_float(val)
             if fval is not None:
@@ -468,22 +570,31 @@ def _normalize_percent_scale(
         return None
     if df is not None and not df.empty:
         norm_lookup = {_norm_key(c): c for c in df.columns}
+        matched_col = None
         for alias in col_aliases:
-            col = norm_lookup.get(_norm_key(alias))
-            if col is not None:
-                series = pd.to_numeric(df[col], errors="coerce").dropna().abs()
-                if not series.empty:
-                    # Nếu toàn bộ chuỗi lịch sử đều <= ngưỡng (ví dụ TCBS trả 0.01..0.45), là tỷ lệ thập phân
-                    return val * 100.0 if float(series.max()) <= threshold else val
+            na = _norm_key(alias)
+            if na in norm_lookup:
+                matched_col = norm_lookup[na]
+                break
+            for nk, orig in norm_lookup.items():
+                if nk.endswith(f"_{na}") or (len(na) >= 5 and na in nk):
+                    matched_col = orig
+                    break
+            if matched_col is not None:
+                break
+        if matched_col is not None:
+            series = pd.to_numeric(df[matched_col], errors="coerce").dropna().abs()
+            if not series.empty:
+                return val * 100.0 if float(series.max()) <= threshold else val
     return val * 100.0 if abs(val) <= threshold else val
 
 
-def _extract_industry(stock: Any) -> str | None:
-    """Lấy thông tin ngành từ company.overview(), trả None nếu lỗi."""
+def _extract_industry(stock: Any, source: str, errors_out: list[str]) -> str | None:
+    """Lấy thông tin ngành từ company.overview(), ghi nhận lỗi nếu thất bại."""
     try:
         ov = stock.company.overview()
     except Exception as exc:
-        logger.debug("Không lấy được overview ngành: %s", exc)
+        errors_out.append(_format_exc(f"overview:{source}.company.overview", exc))
         return None
 
     if ov is None or not isinstance(ov, pd.DataFrame) or ov.empty:
@@ -494,11 +605,11 @@ def _extract_industry(stock: Any) -> str | None:
         lookup = {_norm_key(c): c for c in ov.columns}
         candidates = (
             "industry",
-            "ngành",
-            "nganh",
             "icb_name3",
             "icb_name2",
             "icb_name4",
+            "ngành",
+            "nganh",
             "sector",
             "industry_en",
         )
@@ -511,53 +622,109 @@ def _extract_industry(stock: Any) -> str | None:
                     if text and text.lower() not in ("nan", "none", "n/a"):
                         return text
     except Exception as exc:
-        logger.debug("Lỗi parse ngành từ overview: %s", exc)
+        errors_out.append(_format_exc(f"overview:{source}.parse", exc))
     return None
 
 
-def _safe_call_finance(func: Callable[..., Any], **kwargs: Any) -> pd.DataFrame | None:
+def _safe_call_finance(
+    func: Callable[..., Any],
+    label: str,
+    errors_out: list[str],
+    **kwargs: Any,
+) -> pd.DataFrame | None:
     """Gọi hàm tài chính vnstock linh hoạt theo tham số hỗ trợ ở từng phiên bản."""
     try:
         res = func(**kwargs)
-        return res if isinstance(res, pd.DataFrame) and not res.empty else None
+        if isinstance(res, pd.DataFrame) and not res.empty:
+            return res
+        errors_out.append(f"[{label}] Trả về DataFrame rỗng")
+        return None
     except TypeError:
-        # Một số phiên bản vnstock cũ/mới không nhận 'lang' hoặc 'dropna'
         simplified = {k: v for k, v in kwargs.items() if k == "period"}
         try:
             res = func(**simplified)
-            return res if isinstance(res, pd.DataFrame) and not res.empty else None
+            if isinstance(res, pd.DataFrame) and not res.empty:
+                return res
+            errors_out.append(f"[{label}] Trả về DataFrame rỗng")
+            return None
         except Exception as exc:
-            logger.debug("Lỗi gọi hàm tài chính (%s): %s", func, exc)
+            errors_out.append(_format_exc(label, exc))
             return None
     except Exception as exc:
-        logger.debug("Lỗi gọi hàm tài chính (%s): %s", func, exc)
+        errors_out.append(_format_exc(label, exc))
         return None
+
+
+def _fetch_finance_with_fallback(
+    symbol: str,
+    method_name: str,
+    errors_out: list[str],
+    stocks_cache: dict[str, Any | None],
+) -> tuple[pd.DataFrame | None, str | None]:
+    """Thử gọi stock.finance.<method_name> theo thứ tự nguồn ưu tiên (VCI -> TCBS -> MSN)."""
+    for src in _get_sources():
+        if src not in stocks_cache:
+            stocks_cache[src] = _get_vnstock_stock(symbol, source=src, errors_out=errors_out)
+        stock = stocks_cache[src]
+        if stock is None:
+            continue
+
+        try:
+            finance_obj = getattr(stock, "finance", None)
+            method = getattr(finance_obj, method_name, None) if finance_obj is not None else None
+            if method is None:
+                errors_out.append(f"[finance:{src}.{method_name}] Nguồn không hỗ trợ hàm này")
+                continue
+        except Exception as exc:
+            errors_out.append(_format_exc(f"finance:{src}.{method_name}", exc))
+            continue
+
+        df = _safe_call_finance(
+            method,
+            label=f"finance:{src}.{method_name}",
+            errors_out=errors_out,
+            period="year",
+            lang="en",
+            dropna=True,
+        )
+        if df is not None and not df.empty:
+            return df, src
+    return None, None
 
 
 @_cached(ttl=CACHE_TTL)
 def get_financial_summary(ticker: str) -> dict[str, Any]:
-    """Lấy tóm tắt các chỉ số tài chính theo hợp đồng khóa cứng từ TCBS."""
+    """Lấy tóm tắt chỉ số tài chính theo hợp đồng khóa cứng (ưu tiên VCI, dự phòng TCBS/MSN)."""
     symbol = _normalize_ticker(ticker)
     summary = _empty_financial_summary(symbol)
+    errors: list[str] = []
 
     if not _is_valid_ticker(symbol):
+        _record_errors(symbol, "finance", [f"[finance] Mã không hợp lệ: {ticker!r}"])
         return summary
 
-    stock = _get_vnstock_stock(symbol)
-    if stock is None:
-        return summary
+    stocks_cache: dict[str, Any | None] = {}
 
-    # 1. Ngành
-    summary["industry"] = _extract_industry(stock)
+    # 1. Ngành (thử theo thứ tự nguồn)
+    for src in _get_sources():
+        if src not in stocks_cache:
+            stocks_cache[src] = _get_vnstock_stock(symbol, source=src, errors_out=errors)
+        stock = stocks_cache[src]
+        if stock is None:
+            continue
+        industry = _extract_industry(stock, src, errors)
+        if industry:
+            summary["industry"] = industry
+            break
 
-    # 2. Chỉ số tài chính (ratio)
+    # 2. Chỉ số tài chính (ratio) — hỗ trợ cả tên cột phẳng (TCBS) & MultiIndex (VCI)
     ratio_aliases = {
-        "pe": ["price_to_earning", "pe", "p_e", "p/e"],
-        "pb": ["price_to_book", "pb", "p_b", "p/b"],
-        "roe": ["roe", "return_on_equity"],
-        "roa": ["roa", "return_on_assets"],
-        "eps": ["earning_per_share", "eps"],
-        "bvps": ["book_value_per_share", "bvps"],
+        "pe": ["price_to_earning", "p_e", "p/e", "pe"],
+        "pb": ["price_to_book", "p_b", "p/b", "pb"],
+        "roe": ["roe", "return_on_equity", "roe_%"],
+        "roa": ["roa", "return_on_assets", "roa_%"],
+        "eps": ["earning_per_share", "eps_vnd", "eps"],
+        "bvps": ["book_value_per_share", "bvps_vnd", "bvps"],
         "net_margin": [
             "post_tax_margin",
             "net_profit_margin",
@@ -569,20 +736,21 @@ def get_financial_summary(ticker: str) -> dict[str, Any]:
         "debt_to_equity": [
             "debt_on_equity",
             "debt_to_equity",
+            "debt_equity",
             "d_e",
             "nợ_trên_vốn_chủ_sở_hữu",
             "no_tren_von_chu_so_huu",
         ],
         "dividend_yield": [
-            "dividend",
             "dividend_yield",
+            "dividend",
             "ty_suat_co_tuc",
             "tỷ_suất_cổ_tức",
             "cổ_tức",
         ],
     }
 
-    ratio_df = _safe_call_finance(stock.finance.ratio, period="year", lang="en", dropna=True)
+    ratio_df, ratio_src = _fetch_finance_with_fallback(symbol, "ratio", errors, stocks_cache)
     if ratio_df is not None:
         try:
             if _is_tidy_format(ratio_df):
@@ -610,33 +778,38 @@ def get_financial_summary(ticker: str) -> dict[str, Any]:
                 extracted.get("dividend_yield"), norm_ratio_df, ratio_aliases["dividend_yield"], threshold=0.5
             )
         except Exception as exc:
-            logger.warning("Lỗi đọc bảng ratio %s: %s", symbol, exc)
+            errors.append(_format_exc(f"finance:{ratio_src}.ratio.parse", exc))
+            logger.warning("Lỗi đọc bảng ratio %s (%s): %s", symbol, ratio_src, exc)
 
     # 3. Kết quả kinh doanh (income_statement)
     income_aliases = {
         "revenue": [
-            "revenue",
-            "is_net_revenue",
+            "net_sales",
             "net_revenue",
+            "revenue",
+            "revenue_bn_vnd",
+            "is_net_revenue",
             "doanh_thu_thuần",
             "doanh_thu_thuan",
             "doanh_thu",
             "tổng_thu_nhập_hoạt_động",
         ],
         "net_profit": [
+            "attribute_to_parent_company",
+            "attributable_to_parent_company",
+            "net_profit_for_the_year",
+            "net_profit_after_tax",
             "post_tax_profit",
             "is_net_profit_after_tax",
             "net_profit",
-            "net_profit_after_tax",
-            "attribute_to_parent_company",
+            "lợi_nhuận_sau_thuế_của_cổ_đông_công_ty_mẹ",
             "lợi_nhuận_sau_thuế",
             "loi_nhuan_sau_thue",
             "lợi_nhuận_ròng",
-            "lợi_nhuận_sau_thuế_của_cổ_đông_công_ty_mẹ",
         ],
     }
     income_unit: str | None = None
-    income_df = _safe_call_finance(stock.finance.income_statement, period="year", lang="en", dropna=True)
+    income_df, income_src = _fetch_finance_with_fallback(symbol, "income_statement", errors, stocks_cache)
     if income_df is not None:
         try:
             if _is_tidy_format(income_df):
@@ -646,7 +819,8 @@ def get_financial_summary(ticker: str) -> dict[str, Any]:
             summary["revenue"] = extracted.get("revenue")
             summary["net_profit"] = extracted.get("net_profit")
         except Exception as exc:
-            logger.warning("Lỗi đọc báo cáo KQKD %s: %s", symbol, exc)
+            errors.append(_format_exc(f"finance:{income_src}.income_statement.parse", exc))
+            logger.warning("Lỗi đọc báo cáo KQKD %s (%s): %s", symbol, income_src, exc)
 
     # 4. Bảng cân đối kế toán (balance_sheet)
     balance_aliases = {
@@ -654,6 +828,7 @@ def get_financial_summary(ticker: str) -> dict[str, Any]:
             "total_debt",
             "debt",
             "bs_total_debt",
+            "liabilities",
             "tổng_nợ_vay",
             "tong_no_vay",
             "nợ_phải_trả",
@@ -674,16 +849,17 @@ def get_financial_summary(ticker: str) -> dict[str, Any]:
             "nợ_dài_hạn",
         ],
         "equity": [
+            "owners_equity",
+            "owner_s_equity",
+            "total_equity",
             "equity",
             "bs_equity",
-            "owners_equity",
-            "total_equity",
             "vốn_chủ_sở_hữu",
             "von_chu_so_huu",
         ],
     }
     balance_unit: str | None = None
-    balance_df = _safe_call_finance(stock.finance.balance_sheet, period="year", lang="en", dropna=True)
+    balance_df, balance_src = _fetch_finance_with_fallback(symbol, "balance_sheet", errors, stocks_cache)
     if balance_df is not None:
         try:
             if _is_tidy_format(balance_df):
@@ -701,10 +877,10 @@ def get_financial_summary(ticker: str) -> dict[str, Any]:
             summary["total_debt"] = total_debt
             summary["equity"] = extracted.get("equity")
         except Exception as exc:
-            logger.warning("Lỗi đọc bảng CĐKT %s: %s", symbol, exc)
+            errors.append(_format_exc(f"finance:{balance_src}.balance_sheet.parse", exc))
+            logger.warning("Lỗi đọc bảng CĐKT %s (%s): %s", symbol, balance_src, exc)
 
     # 5. Quy đổi thống nhất đơn vị tiền tệ quy mô lớn (doanh thu, LNST, nợ, VCSH) về VND
-    # TCBS thường trả đơn vị tỷ VND; dùng cùng một hệ số scale cho mọi chỉ tiêu để bảo toàn tỷ số
     unit_hint = " ".join(u for u in (income_unit, balance_unit) if u)
     money_keys = ("revenue", "net_profit", "total_debt", "equity")
     scale = 1.0
@@ -739,4 +915,5 @@ def get_financial_summary(ticker: str) -> dict[str, Any]:
     ):
         summary["debt_to_equity"] = summary["total_debt"] / summary["equity"]
 
+    _record_errors(symbol, "finance", errors)
     return summary
