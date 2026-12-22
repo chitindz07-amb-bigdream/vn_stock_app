@@ -19,12 +19,7 @@ from config import (
 )
 from modules.ai_chat import ChatBot, build_stock_context
 from modules.charts import price_chart
-from modules.data_loader import (
-    get_data_source_info,
-    get_financial_summary,
-    get_last_errors,
-    get_stock_history,
-)
+from modules.data_loader import get_financial_summary, get_stock_history
 from modules.metrics import compute_metrics, fmt, metrics_table_html
 
 st.set_page_config(**PAGE_CONFIG)
@@ -246,7 +241,6 @@ with st.spinner(f"Đang tải dữ liệu {ticker} (ưu tiên {DATA_SOURCE})..."
         fin_summary = {"ticker": ticker}
 
 metrics = compute_metrics(ticker, price_df, fin_summary)
-loader_errors = get_last_errors(ticker)
 
 # Xác định trường hợp mã không tồn tại / API lỗi / dữ liệu rỗng
 has_price = isinstance(price_df, pd.DataFrame) and not price_df.empty
@@ -255,12 +249,10 @@ has_fin = any(metrics.get(k) is not None for k in numeric_fin_keys)
 
 
 def _render_debug_errors(expanded: bool = False) -> None:
-    if not loader_errors and not top_level_exceptions:
+    if not top_level_exceptions:
         return
     with st.expander("🔍 Chi tiết lỗi kỹ thuật (debug)", expanded=expanded):
-        st.caption(f"`{get_data_source_info()}`")
-        if loader_errors:
-            st.code("\n".join(loader_errors), language="text")
+        st.caption(f"Nguồn dữ liệu: `{_SOURCES_LABEL}` (HTTP API)")
         for exc in top_level_exceptions:
             st.exception(exc)
 
